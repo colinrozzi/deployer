@@ -8,7 +8,7 @@
     # the theater the tests run against: server2's (host's flake.lock), pinned with its narHash
     theater.url = "github:colinrozzi/theater/bc9ebc9a62ce8a1668f5f919a4c7b36f1946952c";
     # the root the tests deploy through: one with `deploy` (root 0.6.0, experiment 0354)
-    root.url = "github:colinrozzi/root/2b59bdb35ab6622c14c9d86e931df7d4b6fe06c2";
+    root.url = "github:colinrozzi/root/6e05f412553d361530f0ea5dabcc945984f6fde6";
   };
 
   outputs = { self, nixpkgs, crane, rust-overlay, theater, root, ... }:
@@ -42,7 +42,7 @@
       };
       children = pkgs.symlinkJoin {
         name = "deployer-test-children";
-        paths = map child [ "stay-0" "stay-1" "exit-2" "stay-3" "exit-4" ];
+        paths = map child [ "stay-0" "stay-1" "exit-2" "stay-3" "exit-4" "stay-5" ];
       };
       # what a host installs: the wasm and its sha256
       deployer = pkgs.runCommand "deployer" { } ''

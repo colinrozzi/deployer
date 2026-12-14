@@ -7,10 +7,13 @@
 # - a build on `latest` is fetched, checked and deployed (root runs it: package=SHA), and
 #   settles as good;
 # - a bad build (its init exits) is rolled back to the last good, and never deployed again;
-# - no downgrade: `latest` pointed back at a build it replaced deploys nothing;
+# - latest lines with a bad commit, asset or sha are ignored;
+# - a package file cut short is fetched again, not failed at root;
+# - no downgrade: `latest` pointed back at a build it replaced, or at one it skipped (never
+#   deployed), deploys nothing;
 # - after a restart (root's autostart runs the manifest's package) it restores the last good;
 # - a rollback that fails (the last good's file gone) holds the child.
-# CHILDREN_DIR has child-{stay-0,stay-1,exit-2,stay-3,exit-4}.wasm, each different bytes.
+# CHILDREN_DIR has child-{stay-0,stay-1,exit-2,stay-3,exit-4,stay-5}.wasm, each different bytes.
 # Exits non-zero on the first thing wrong. Needs openssl and python3 on PATH.
 set -euo pipefail
 theater=$1 root_wasm=$2 deployer_wasm=$3 children=$4 client=$5 port=${6:-7910}
@@ -49,7 +52,7 @@ publish() { # publish MODE: the build of child MODE as main's newest, named by a
   echo "$c hello.wasm $(sha "$children/child-$1.wasm")" > "$rel/latest"
 }
 s0=$(sha "$children/child-stay-0.wasm") s1=$(sha "$children/child-stay-1.wasm") s2=$(sha "$children/child-exit-2.wasm")
-s3=$(sha "$children/child-stay-3.wasm") s4=$(sha "$children/child-exit-4.wasm")
+s3=$(sha "$children/child-stay-3.wasm") s4=$(sha "$children/child-exit-4.wasm") s5=$(sha "$children/child-stay-5.wasm")
 
 # --- root, its two children (hello, on child-stay-0 by its manifest; the deployer), every grant stated
 cat > "$dir/root.toml" <<EOF
@@ -266,16 +269,39 @@ sleep 4
 [ "$(grep -c "root: deploy hello $s2 " "$dir/log")" = "$n" ] || fail "a failed build was deployed again"
 echo "ok: a failed build isn't deployed again"
 
-# --- a newer good build, then latest pointed back at the one it replaced: no downgrade
+# --- latest lines it must ignore: a short commit, another asset, a short sha (stay-0's file in place)
+c0=$(printf stay-0 | sha1sum | cut -d' ' -f1)
+install -m 644 "$children/child-stay-0.wasm" "$rel/hello-$c0.wasm"
+{ echo "${c0:0:39} hello.wasm $s0"; echo "$c0 other.wasm $s0"; echo "$c0 hello.wasm ${s0:0:63}"; echo "$c0 hello.wasm $s0 extra"; } > "$rel/latest"
+sleep 4
+logged "root: deploy hello $s0 " && fail "a bad latest line was deployed"
+echo "ok: latest lines with a bad commit, asset or sha are ignored"
+
+# --- a build skipped (its file missing, so never deployed) moves off when latest moves on
+c5=$(printf stay-5 | sha1sum | cut -d' ' -f1)
+echo "$c5 hello.wasm $s5" > "$rel/latest"
+wait_for 20 "a build whose file is missing is skipped" logged "deployer: hello build ${s5:0:12} (${c5:0:12}): .*not found"
+
+# --- a package cut short on disk is fetched again; then a newer good build settles
+head -c 1000 "$children/child-stay-3.wasm" > "$dir/deployer/packages/$s3.wasm"
 publish stay-3
+wait_for 20 "a package cut short is fetched again" logged "deployer: $dir/deployer/packages/$s3.wasm doesn't hash to its name"
 wait_for 30 "the next build deployed and settled" logged "deployer: hello ${s3:0:12} is good"
+grep -q "^off hello $s5\$" "$dir/deployer/state" || fail "the skipped build isn't moved off"
+
+# --- latest pointed back at the one it replaced, or the one it skipped: no downgrade
 grep -q "^off hello $s1\$" "$dir/deployer/state" || fail "the replaced build isn't moved off"
 publish stay-1
 sleep 4
 runs "$s3" || fail "latest pointed back at a replaced build moved the child"
 logged "root: deploy hello $s1 asked by deployer (merge" && [ "$(grep -c "root: deploy hello $s1 asked by deployer (merge" "$dir/log")" -gt 1 ] \
   && fail "a replaced build was deployed from latest"
-echo "ok: no downgrade to a build it moved off"
+install -m 644 "$children/child-stay-5.wasm" "$rel/hello-$c5.wasm"
+echo "$c5 hello.wasm $s5" > "$rel/latest"
+sleep 4
+logged "root: deploy hello $s5 " && fail "a skipped build was deployed from latest"
+runs "$s3" || fail "latest pointed back at a skipped build moved the child"
+echo "ok: no downgrade to a build it moved off, deployed or skipped"
 
 # --- a restart: root's autostart runs the manifest's package, the deployer restores the last good
 down

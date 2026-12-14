@@ -22,10 +22,13 @@
 //!   person acts (the host restarts the deployer, or edits its state).
 //!   Settled, the build is the child's last good. A death later isn't seen:
 //!   this doesn't catch a loop that never dies (0350's wipe loop).
-//! - **No downgrades** (lux): every build a child has moved off (replaced by a
-//!   newer good one, or failed) is never taken from `latest` again, so `latest`
-//!   can only take a child to a build it hasn't run. The way back is its own
-//!   rollback.
+//! - **No downgrades** (lux): a build a child has moved off is never taken from
+//!   `latest` again: one replaced by a newer good one, one that failed, the one
+//!   it ran when the deployer started, and every one `latest` named before it
+//!   named another, deployed or not. So `latest` can only take a child forward.
+//!   The way back is its own rollback.
+//! - **A child a person stopped** (root answers `err NAME is stopped`) is left
+//!   alone for ten minutes at a time, its build neither failed nor moved off.
 //! - **After root restarts** (root's autostart starts each child on its
 //!   manifest's package), it deploys each child's last good again.
 //!
@@ -223,6 +226,7 @@ const MAX_PACKAGE: usize = 16 * 1024 * 1024;
 /// A read from root's way in that takes longer than this fails the command.
 const ROOT_TIMEOUT_MS: u64 = 30_000;
 const CONTEXT: &str = "root-auth-v1";
+const RETRY_MS: u64 = 60_000;
 
 // ── state ────────────────────────────────────────────────────────────────────
 
@@ -237,6 +241,12 @@ struct ChildState {
     held: bool,
     /// What root last said it runs (a sha256), or None for its manifest's package.
     runs: Option<String>,
+    /// The sha `latest` last named for it. When `latest` names another, this one
+    /// is moved off, deployed or not, so neither a build coalescing skipped nor
+    /// one from before it started can come back through `latest` (lux).
+    latest: Option<String>,
+    /// Root answered that a person stopped it: no deploys to it until then.
+    paused_until: u64,
 }
 
 struct Job {
@@ -263,6 +273,10 @@ struct Deployer {
     next_poll: u64,
     /// Root's view not read yet since this start (root may still be starting us).
     restore: bool,
+    /// When to try root again after it refused or wasn't there: once a minute, so
+    /// a key not yet on the allowlist stays under root's 5 failed auths a minute
+    /// from one address (which would lock that address out, root's own client too).
+    retry_at: u64,
 }
 
 /// The actor's state. A module is single-threaded and an export runs to the
@@ -505,7 +519,7 @@ fn start_up(config: Value) -> Result<(), String> {
         if follows.is_empty() { String::from("nothing") } else { follows.join(", ") }
     ));
     unsafe {
-        *STATE.0.get() = Some(Deployer { s, children, queue: Vec::new(), watch: None, next_poll: 0, restore: true });
+        *STATE.0.get() = Some(Deployer { s, children, queue: Vec::new(), watch: None, next_poll: 0, restore: true, retry_at: 0 });
     }
     load_state()?;
     res(timer_set_interval(String::from("tick"), d().s.tick_ms)).map_err(|e| format!("timer: {}", e))?;
@@ -514,7 +528,7 @@ fn start_up(config: Value) -> Result<(), String> {
 
 // ── state file ───────────────────────────────────────────────────────────────
 
-/// `<dir>/state`: `good CHILD SHA`, `off CHILD SHA` and `held CHILD` lines.
+/// `<dir>/state`: `good CHILD SHA`, `off CHILD SHA`, `latest CHILD SHA` and `held CHILD` lines.
 /// Lines for children it no longer follows are dropped.
 fn load_state() -> Result<(), String> {
     let path = format!("{}/state", d().s.dir);
@@ -529,6 +543,7 @@ fn load_state() -> Result<(), String> {
         match w.as_slice() {
             ["good", c, sha] if followed(c) && is_hex(sha, 64) => dd.child(c).good = Some(sha.to_string()),
             ["off", c, sha] if followed(c) && is_hex(sha, 64) => dd.child(c).off.push(sha.to_string()),
+            ["latest", c, sha] if followed(c) && is_hex(sha, 64) => dd.child(c).latest = Some(sha.to_string()),
             ["held", c] if followed(c) => dd.child(c).held = true,
             _ => {}
         }
@@ -555,6 +570,9 @@ fn save_state() {
         for o in &c.off {
             out.push_str(&format!("off {} {}\n", name, o));
         }
+        if let Some(l) = &c.latest {
+            out.push_str(&format!("latest {} {}\n", name, l));
+        }
         if c.held {
             out.push_str(&format!("held {}\n", name));
         }
@@ -570,7 +588,10 @@ fn save_state() {
 #[export(name = "theater:simple/timer.handle-tick")]
 fn handle_tick(_name: String) -> Value {
     let now = timer_now();
-    if d().restore && !restore() {
+    if d().restore && (now < d().retry_at || !restore()) {
+        if now >= d().retry_at {
+            d().retry_at = now + RETRY_MS;
+        }
         return ok_unit();
     }
     if d().watch.is_some() {
@@ -605,6 +626,12 @@ fn restore() -> bool {
         let runs = list.iter().find(|r| r.name == name && r.state == "running").and_then(|r| r.package.clone());
         let c = dd.child(&name);
         c.runs = runs.clone();
+        // what it runs now is never taken from latest again (lux): only forward
+        if let Some(r) = runs.clone() {
+            if !c.off.contains(&r) {
+                c.off.push(r);
+            }
+        }
         if let Some(good) = c.good.clone() {
             if runs.as_deref() != Some(good.as_str()) && !c.held {
                 dd.queue.push(Job { child: name, sha: good, why: String::from("restore: root runs another package") });
@@ -640,10 +667,26 @@ fn poll() {
             let children: Vec<String> =
                 dd.s.follows.iter().filter(|f| f.repo == repo && f.asset == *asset).map(|f| f.child.clone()).collect();
             for child in children {
+                moved(&child, sha);
                 consider(&child, commit, sha);
             }
         }
     }
+}
+
+/// `latest` names SHA for CHILD: the build it named before is moved off,
+/// deployed or not, unless the child runs it now.
+fn moved(child: &str, sha: &str) {
+    let c = d().child(child);
+    if c.latest.as_deref() == Some(sha) {
+        return;
+    }
+    if let Some(old) = c.latest.replace(sha.to_string()) {
+        if c.runs.as_deref() != Some(old.as_str()) && !c.off.contains(&old) {
+            c.off.push(old);
+        }
+    }
+    save_state();
 }
 
 /// A build `latest` names for CHILD: queued unless the child runs it, is held,
@@ -651,7 +694,7 @@ fn poll() {
 fn consider(child: &str, commit: &str, sha: &str) {
     let dd = d();
     let c = dd.child(child);
-    if c.held || c.runs.as_deref() == Some(sha) || c.off.iter().any(|o| o == sha) {
+    if c.held || c.runs.as_deref() == Some(sha) || c.off.iter().any(|o| o == sha) || timer_now() < c.paused_until {
         return;
     }
     if dd.watch.as_ref().is_some_and(|w| w.child == child && w.sha == sha) || dd.queue.iter().any(|j| j.child == child && j.sha == sha) {
@@ -680,8 +723,16 @@ fn consider(child: &str, commit: &str, sha: &str) {
 fn fetch(child: &str, commit: &str, sha: &str) -> Result<(), String> {
     let dd = d();
     let path = format!("{}/{}.wasm", packages(&dd.s), sha);
+    // One already there is hashed again: a file cut short (a crash, a full
+    // disk) is fetched again, not failed at root and moved off (lux).
     if exists(&path) {
-        return Ok(());
+        match read(&path) {
+            Ok(b) if hex(&Sha256::digest(&b)) == sha => return Ok(()),
+            _ => {
+                log(format!("deployer: {} doesn't hash to its name; fetching it again", path));
+                let _ = res(fs_delete_file(rel(&path)));
+            }
+        }
     }
     let f = dd.follow(child);
     let stem = f.asset.trim_end_matches(".wasm");
@@ -745,6 +796,11 @@ fn start_deploy(job: Job, now: u64) {
                 Some(id) => {
                     d().child(&job.child).runs = Some(job.sha.clone());
                     d().watch = Some(Watch { child: job.child, sha: job.sha, id: id.trim().to_string(), since: now, prev });
+                }
+                // a person stopped it: not this build's fault; leave it alone a while
+                None if answer == format!("err {} is stopped", job.child) => {
+                    log(format!("deployer: {} is stopped by a person; not deploying to it for 10 min", job.child));
+                    d().child(&job.child).paused_until = now + 600_000;
                 }
                 None => {
                     d().child(&job.child).runs = None;
