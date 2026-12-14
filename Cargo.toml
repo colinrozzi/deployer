@@ -1,0 +1,18 @@
+[package]
+name = "deployer"
+version = "0.1.0"
+edition = "2021"
+description = "Ships a merge to main onto a host's children, through root's deploy (host's docs/0354-deployer.md)"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+packr-guest = "0.24"
+sha2 = { version = "0.10", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true

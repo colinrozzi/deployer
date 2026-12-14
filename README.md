@@ -31,10 +31,16 @@ hashed. Only the bytes come from here.
 - **A failed rollback holds the child**: nothing more is deployed to it until
   a person acts (removes the `held` line from `<dir>/state` and restarts it,
   or fixes it by host PR).
-- **No downgrades** (lux): every build a child has moved off, replaced by a
-  newer good one or failed, is never taken from `latest` again, so `latest`
-  can only take a child to a build it hasn't run. The way back is its own
-  rollback.
+- **No downgrades** (lux): a build a child has moved off is never taken from
+  `latest` again: one replaced by a newer good one, one that failed, the one
+  it ran when the deployer started, and every one `latest` named before it
+  named another, deployed or not (a build coalescing skipped, or one from
+  before the deployer). So `latest` can only take a child forward. The way
+  back is its own rollback.
+- **A package already on disk is hashed again** before use: one cut short by
+  a crash is fetched again, not failed at root.
+- **A child a person stopped** (root answers `err NAME is stopped`) is left
+  alone for ten minutes at a time; its build is neither failed nor moved off.
 - **After a restart** of root (whose autostart starts each child on its
   manifest's package), it deploys each child's last good again.
 - **Its reasons** go into root's log as the WHY of each deploy (`merge
@@ -69,7 +75,11 @@ and its public half written to `<dir>/root-key.pub`; until a host PR puts that
 on root's allowlist (`deployer <key> read deploy:CHILD...`), root refuses it and
 it deploys nothing.
 
-`<dir>/state` has `good CHILD SHA`, `off CHILD SHA` and `held CHILD` lines.
+`<dir>/state` has `good CHILD SHA`, `off CHILD SHA`, `latest CHILD SHA` and
+`held CHILD` lines.
+
+Until its key is on root's allowlist, it tries root once a minute, below
+root's 5 failed auths a minute from one address.
 
 ## Its grants
 
@@ -96,7 +106,10 @@ CA):
   `package=SHA`) and settles as good, with the merge in root's log;
 - a bad build (its init exits) is rolled back to the last good and never
   deployed again;
-- `latest` pointed back at a build it replaced deploys nothing;
+- `latest` lines with a bad commit, asset or sha are ignored;
+- a package file cut short is fetched again;
+- `latest` pointed back at a build it replaced, or at one it skipped (its
+  file missing, so never deployed), deploys nothing;
 - after a restart, the last good is restored;
 - a rollback that fails (the last good's file gone) holds the child, and
   nothing more is deployed to it.
