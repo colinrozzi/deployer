@@ -11,7 +11,9 @@ a host PR, while every grant stays the host's. A Rust actor on plain
 ## What it does
 
 For each child it follows, each `poll_s` it reads the repo's
-`https://github.com/OWNER/REPO/releases/download/main-builds/latest`: one line
+`https://github.com/OWNER/REPO/releases/download/STORE/latest` (STORE is the
+repo's standing release, `main-builds` unless its follow line names another,
+as field-view's `main-builds-2`): one line
 per artifact, `<commit> <ASSET> <sha256>`, which the repo's `publish` workflow
 moves forward after every green build of main. A build the child hasn't run
 it downloads (`<stem>-<commit>.wasm`), checks against that sha256, and keeps
@@ -65,7 +67,7 @@ as=deployer                      its name in root's allowlist
 dir=/var/lib/host/deployer       packages/ (root reads it), state, root-key.pub
 poll_s=60                        how often it reads latest
 settle_s=300                     how long a deploy is watched
-follow viewer-private colinrozzi/field-view field-viewer.wasm
+follow viewer-private colinrozzi/field-view field-viewer.wasm main-builds-2
 follow tree-private colinrozzi/tree-view tree-view.wasm
 ```
 

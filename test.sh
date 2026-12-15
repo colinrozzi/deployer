@@ -38,9 +38,10 @@ pin=$("$client" fingerprint "$dir/tls/cert.pem")
 "$client" keygen "$dir/admin.key" > "$dir/admin.pub"
 echo "admin $(cat "$dir/admin.pub") admin" > "$dir/allowlist"
 
-# --- the fake GitHub: /colinrozzi/hello/releases/download/main-builds/{latest,hello-COMMIT.wasm}
+# --- the fake GitHub: /colinrozzi/hello/releases/download/main-builds-2/{latest,hello-COMMIT.wasm}, a
+# store not named main-builds (follow's STORE), as field-view's
 web_port=$((port + 1))
-rel=$dir/www/colinrozzi/hello/releases/download/main-builds
+rel=$dir/www/colinrozzi/hello/releases/download/main-builds-2
 mkdir -p "$rel"
 (cd "$dir/www" && exec python3 -m http.server "$web_port" --bind 127.0.0.1 > "$dir/web.log" 2>&1) &
 web=$!
@@ -175,7 +176,7 @@ github=http://127.0.0.1:$web_port
 tick_s=1
 poll_s=1
 settle_s=3
-follow hello colinrozzi/hello hello.wasm
+follow hello colinrozzi/hello hello.wasm main-builds-2
 """
 
 [[handler]]

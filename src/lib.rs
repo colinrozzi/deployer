@@ -2,8 +2,9 @@
 //! host's docs/0354-deployer.md; experiment 0354).
 //!
 //! One of root's children. For each child it follows (`follow CHILD REPO
-//! ASSET` in its initial_state, written by the host from reviewed config), it
-//! reads `<github>/<REPO>/releases/download/main-builds/latest` each `poll_s`:
+//! ASSET [STORE]` in its initial_state, written by the host from reviewed
+//! config), it reads `<github>/<REPO>/releases/download/<STORE>/latest` each
+//! `poll_s` (STORE is the repo's standing release, `main-builds` by default):
 //! lines of `<commit> <ASSET> <sha256>`, which the repo's publish workflow
 //! moves forward on every green main. A build it hasn't run is downloaded
 //! (`<stem>-<commit>.wasm`), checked against its sha256, and kept in
@@ -194,6 +195,9 @@ struct Follow {
     child: String,
     repo: String,
     asset: String,
+    /// The repo's standing release of main builds: `main-builds`, unless the
+    /// repo had to take another name (field-view: main-builds-2).
+    store: String,
 }
 
 /// From the manifest's `initial_state`: `key=value` lines and `follow` lines.
@@ -389,6 +393,11 @@ fn valid_repo(repo: &str) -> bool {
     matches!(repo.split_once('/'), Some((o, r)) if ok(o) && ok(r))
 }
 
+/// A release's tag, as a plain path segment.
+fn valid_store(store: &str) -> bool {
+    (1..=64).contains(&store.len()) && !store.starts_with('.') && store.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 /// `name.wasm`, a plain file name.
 fn valid_asset(asset: &str) -> bool {
     asset.len() <= 128
@@ -447,16 +456,18 @@ fn start_up(config: Value) -> Result<(), String> {
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(rest) = line.strip_prefix("follow ") {
             let w: Vec<&str> = rest.split_whitespace().collect();
-            let [child, repo, asset] = w.as_slice() else {
-                return Err(format!("follow takes CHILD REPO ASSET: {:?}", line));
+            let (child, repo, asset, store) = match w.as_slice() {
+                [c, r, a] => (*c, *r, *a, "main-builds"),
+                [c, r, a, st] => (*c, *r, *a, *st),
+                _ => return Err(format!("follow takes CHILD REPO ASSET [STORE]: {:?}", line)),
             };
-            if !valid_name(child) || !valid_repo(repo) || !valid_asset(asset) {
-                return Err(format!("follow {:?}: a child [a-z0-9-]{{1,32}}, owner/repo, name.wasm", rest));
+            if !valid_name(child) || !valid_repo(repo) || !valid_asset(asset) || !valid_store(store) {
+                return Err(format!("follow {:?}: a child [a-z0-9-]{{1,32}}, owner/repo, name.wasm, a release tag", rest));
             }
             if s.follows.iter().any(|f| f.child == *child) {
                 return Err(format!("{} is followed twice", child));
             }
-            s.follows.push(Follow { child: child.to_string(), repo: repo.to_string(), asset: asset.to_string() });
+            s.follows.push(Follow { child: child.to_string(), repo: repo.to_string(), asset: asset.to_string(), store: store.to_string() });
             continue;
         }
         let Some((k, v)) = line.split_once('=') else { return Err(format!("not key=value: {:?}", line)) };
@@ -645,11 +656,11 @@ fn restore() -> bool {
 /// downloaded, checked and queued.
 fn poll() {
     let dd = d();
-    let mut repos: Vec<String> = dd.s.follows.iter().map(|f| f.repo.clone()).collect();
-    repos.sort();
-    repos.dedup();
-    for repo in repos {
-        let url = format!("{}/{}/releases/download/main-builds/latest", dd.s.github, repo);
+    let mut stores: Vec<(String, String)> = dd.s.follows.iter().map(|f| (f.repo.clone(), f.store.clone())).collect();
+    stores.sort();
+    stores.dedup();
+    for (repo, store) in stores {
+        let url = format!("{}/{}/releases/download/{}/latest", dd.s.github, repo, store);
         let text = match get(&url, MAX_LATEST) {
             Ok(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
             Ok(None) => continue, // 404: nothing published yet, or mid-update
@@ -665,7 +676,7 @@ fn poll() {
                 continue;
             }
             let children: Vec<String> =
-                dd.s.follows.iter().filter(|f| f.repo == repo && f.asset == *asset).map(|f| f.child.clone()).collect();
+                dd.s.follows.iter().filter(|f| f.repo == repo && f.store == store && f.asset == *asset).map(|f| f.child.clone()).collect();
             for child in children {
                 moved(&child, sha);
                 consider(&child, commit, sha);
@@ -736,7 +747,7 @@ fn fetch(child: &str, commit: &str, sha: &str) -> Result<(), String> {
     }
     let f = dd.follow(child);
     let stem = f.asset.trim_end_matches(".wasm");
-    let url = format!("{}/{}/releases/download/main-builds/{}-{}.wasm", dd.s.github, f.repo, stem, commit);
+    let url = format!("{}/{}/releases/download/{}/{}-{}.wasm", dd.s.github, f.repo, f.store, stem, commit);
     let wasm = get(&url, MAX_PACKAGE)?.ok_or_else(|| format!("{} not found", url))?;
     let got = hex(&Sha256::digest(&wasm));
     if got != sha {
@@ -861,11 +872,12 @@ fn check_watch(now: u64) {
 /// holds it.
 fn failed(child: &str, sha: &str, why: &str) {
     let dd = d();
-    let (repo, asset) = {
+    let (repo, asset, store) = {
         let f = dd.follow(child);
-        (f.repo.clone(), f.asset.clone())
+        (f.repo.clone(), f.asset.clone(), f.store.clone())
     };
-    let siblings: Vec<String> = dd.s.follows.iter().filter(|f| f.repo == repo && f.asset == asset).map(|f| f.child.clone()).collect();
+    let siblings: Vec<String> =
+        dd.s.follows.iter().filter(|f| f.repo == repo && f.asset == asset && f.store == store).map(|f| f.child.clone()).collect();
     for s in &siblings {
         let c = dd.child(s);
         if !c.off.iter().any(|o| o == sha) {
